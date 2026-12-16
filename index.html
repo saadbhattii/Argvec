@@ -253,6 +253,10 @@ input[type=range]{ accent-color:var(--accent); width:100%; }
         <button type="button" data-theme="light">Light</button><button type="button" data-theme="dark">Dark</button>
       </div>
     </div>
+    <div class="field">
+      <span class="flabel" id="shareLabel">Share</span>
+      <button class="btn" id="share" type="button" aria-labelledby="shareLabel share" title="Copy a link that opens this circuit">Copy link</button>
+    </div>
   </div>
 </header>
 
@@ -558,10 +562,80 @@ var Q = (function () {
     }).join("");
   }
 
+  // ---------- circuit <-> share text (the JSON after "#circuit=" in the URL) ----------
+  // Wires are 1-based here (q1 = 1) so the text matches what the app shows.
+  // {"n":2,"init":"10","probeStart":1,"gates":[{"gate":"H","t":[1]},{"gate":"X","t":[2],"c":[1],"probe":1}]}
+  // init is left out for all zeros; otherwise "0110" (basis), "+" (equal superposition) or {"random":seed}.
+  var MAX_QUBITS = 5;
+  function toShare(st) {
+    var o = { n: st.n }, k = st.init && st.init.kind;
+    if (k === "basis") o.init = st.init.bits;
+    else if (k === "plus") o.init = "+";
+    else if (k === "random") o.init = { random: st.init.seed };
+    if (st.probeStart) o.probeStart = 1;
+    o.gates = st.circuit.map(function (g) {
+      var e = { gate: g.base, t: g.targets.map(function (q) { return q + 1; }) };
+      if (g.ctrl && g.ctrl.length) e.c = g.ctrl.map(function (q) { return q + 1; });
+      if (g.actrl && g.actrl.length) e.ac = g.actrl.map(function (q) { return q + 1; });
+      if (BASE[g.base].params.length) e.p = (g.params || []).slice();
+      if (g.probe) e.probe = 1;
+      return e;
+    });
+    return JSON.stringify(o);
+  }
+  function fromShare(text) {
+    var o;
+    try { o = JSON.parse(text); } catch (e) { throw new Error("the circuit text is not valid JSON"); }
+    if (!o || typeof o !== "object" || Array.isArray(o)) throw new Error("expected a JSON object");
+    var list = o.gates === undefined ? [] : o.gates;
+    if (!Array.isArray(list)) throw new Error('"gates" must be a list');
+    var isInt = function (v) { return typeof v === "number" && Math.floor(v) === v; };
+    var wires = function (v, what, i) {
+      if (v === undefined) return [];
+      if (isInt(v)) v = [v];
+      if (!Array.isArray(v) || !v.every(isInt)) throw new Error("gate " + (i + 1) + ": " + what + " must be qubit numbers");
+      return v;
+    };
+    var need = 1, raw = list.map(function (e, i) {
+      if (!e || typeof e !== "object") throw new Error("gate " + (i + 1) + " is not an object");
+      var d = BASE[e.gate];
+      if (!d || !Object.prototype.hasOwnProperty.call(BASE, e.gate)) throw new Error("gate " + (i + 1) + ': unknown gate "' + e.gate + '"');
+      var t = wires(e.t, "targets", i), c = wires(e.c, "controls", i), a = wires(e.ac, "anti-controls", i);
+      if (t.length !== d.kind) throw new Error("gate " + (i + 1) + ": " + e.gate + " needs " + d.kind + (d.kind === 1 ? " target" : " targets"));
+      var all = t.concat(c, a);
+      all.forEach(function (q) { if (q < 1) throw new Error("gate " + (i + 1) + ": qubit numbers start at 1"); need = Math.max(need, q); });
+      if (all.some(function (q, j) { return all.indexOf(q) !== j; })) throw new Error("gate " + (i + 1) + " uses the same qubit twice");
+      var p = d.def ? d.def.slice() : [];
+      if (e.p !== undefined) {
+        if (!Array.isArray(e.p) || e.p.length !== d.params.length || !e.p.every(function (v) { return typeof v === "number" && isFinite(v); }))
+          throw new Error("gate " + (i + 1) + ": " + e.gate + " takes " + d.params.length + " angle" + (d.params.length === 1 ? "" : "s") + " in degrees");
+        p = e.p.slice();
+      }
+      var g = { base: e.gate, targets: t.map(function (q) { return q - 1; }),
+                ctrl: c.map(function (q) { return q - 1; }).sort(function (x, y) { return x - y; }),
+                actrl: a.map(function (q) { return q - 1; }).sort(function (x, y) { return x - y; }), params: p };
+      if (e.probe) g.probe = true;
+      return g;
+    });
+    var n = o.n === undefined ? need : o.n;
+    if (!isInt(n) || n < 1 || n > MAX_QUBITS) throw new Error("the number of qubits must be 1 to " + MAX_QUBITS);
+    if (need > n) throw new Error("a gate uses q" + need + " but the circuit has " + n + (n === 1 ? " qubit" : " qubits"));
+    var init = { kind: "zero", bits: "0".repeat(n), seed: 1 }, v = o.init;
+    if (v === undefined || v === 0 || v === "0") {}
+    else if (v === "+") init.kind = "plus";
+    else if (typeof v === "string" && /^[01]+$/.test(v)) {
+      if (v.length !== n) throw new Error('init "' + v + '" needs exactly ' + n + " bits");
+      init.kind = "basis"; init.bits = v;
+    } else if (v && typeof v === "object" && isInt(v.random)) { init.kind = "random"; init.seed = v.random; }
+    else throw new Error('init must be bits like "01", "+" or {"random": seed}');
+    return { n: n, init: init, circuit: raw, probeStart: !!o.probeStart };
+  }
+
   return {
     BASE: BASE, bit: bit, compile: compile, apply: apply, flows: flows, classify: classify, changed: changed,
     initState: initState, qubitInfo: qubitInfo, norm: norm, gateName: gateName, fmtNum: fmtNum,
-    bits: bits, subBits: subBits, coefHTML: coefHTML, formulaHTML: formulaHTML, matrixOf: matrixOf
+    bits: bits, subBits: subBits, coefHTML: coefHTML, formulaHTML: formulaHTML, matrixOf: matrixOf,
+    toShare: toShare, fromShare: fromShare
   };
 })();
 if (typeof module !== "undefined") module.exports = Q;
@@ -633,6 +707,75 @@ if (typeof module !== "undefined") module.exports = Q;
   var KEY = "argvec-v3";
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify({ n: S.n, init: S.init, circuit: S.circuit, cursor: S.cursor, probeStart: S.probeStart, view: S.view })); } catch (e) {}
+    syncUrl();
+  }
+
+  // ---------- circuit in the URL ----------
+  // The circuit lives in the hash as #circuit=<json>, so sharing the address shares the circuit.
+  // The JSON is percent-encoded only when it has to be, which keeps the address bar readable.
+  // The first edit after opening a link adds a history entry, so Back returns to what was shared;
+  // later edits replace the current entry instead of filling history with every step.
+  var URL_KEY = "circuit", urlMemorable = false, urlLast = null;
+  function hashParams() {
+    var out = {}, h = location.hash.replace(/^#/, "");
+    if (!h) return out;
+    h.split("&").forEach(function (part) {
+      var i = part.indexOf("="), k = i < 0 ? part : part.slice(0, i), v = i < 0 ? "" : part.slice(i + 1);
+      try { out[decodeURIComponent(k)] = decodeURIComponent(v); } catch (e) { out[k] = v; }
+    });
+    return out;
+  }
+  function circuitHash(escapeAll) {
+    var json = Q.toShare(S);
+    return "#" + URL_KEY + "=" + (escapeAll || /[%&#]/.test(json) ? encodeURIComponent(json) : json);
+  }
+  function shareUrl() { return location.href.split("#")[0] + circuitHash(true); }
+  function syncUrl() {
+    var h = circuitHash(false);
+    if (h === urlLast) return;
+    urlLast = h;
+    try {
+      if (urlMemorable) history.pushState(null, "", h); else history.replaceState(null, "", h);
+    } catch (e) {
+      try { location.hash = h; } catch (e2) {}
+    }
+    urlMemorable = false;
+  }
+  // Returns true when the URL held a circuit and it was loaded into S.
+  function loadFromUrl() {
+    var text = hashParams()[URL_KEY];
+    if (text === undefined) return false;
+    var d;
+    try { d = Q.fromShare(text); }
+    catch (e) { toast("Couldn't open the circuit in this link: " + e.message + "."); return false; }
+    S.n = d.n; S.init = d.init; S.circuit = d.circuit; S.cursor = 0; S.probeStart = d.probeStart;
+    urlLast = circuitHash(false);
+    // An empty circuit isn't worth coming back to, same as Quirk.
+    urlMemorable = d.circuit.length > 0 || d.probeStart;
+    return true;
+  }
+  function onUrlChange() {
+    var text = hashParams()[URL_KEY];
+    if (text === undefined) return;
+    try { if (Q.toShare(Q.fromShare(text)) === Q.toShare(S)) return; } catch (e) {}
+    stopAll(); pushHist();
+    if (!loadFromUrl()) { hist.pop(); return; }
+    editor.bound = null;
+    recompute(); save(); renderAll();
+  }
+  function copyShareLink() {
+    var url = shareUrl();
+    var done = function () { toast("Link copied. Anyone who opens it gets this circuit."); };
+    var fallback = function () {
+      var ta = document.createElement("textarea");
+      ta.value = url; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      var ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
+      document.body.removeChild(ta);
+      if (ok) done(); else window.prompt("Copy this link:", url);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(done, fallback);
+    else fallback();
   }
   function load() {
     try {
@@ -1466,6 +1609,7 @@ if (typeof module !== "undefined") module.exports = Q;
 
   // ---------- events ----------
   function wire() {
+    $("#share").addEventListener("click", copyShareLink);
     $("#nq").addEventListener("click", function (ev) { var b = ev.target.closest("button"); if (b) setN(+b.dataset.n); });
     $("#initKind").addEventListener("change", function () {
       var v = this.value;
@@ -1648,14 +1792,19 @@ if (typeof module !== "undefined") module.exports = Q;
 
   // ---------- boot ----------
   function boot() {
-    if (!load()) {
+    var fromLink = loadFromUrl();
+    if (!fromLink && !load()) {
       var e = EXAMPLES[0];
       S.n = e.n; S.init = { kind: "zero", bits: "00", seed: 1 }; S.circuit = JSON.parse(JSON.stringify(e.c)); S.cursor = 0; S.probeStart = !!e.probeStart;
     }
+    if (fromLink) { try { var d = JSON.parse(localStorage.getItem(KEY) || "{}"); if (d.view) for (var k in S.view) if (k in d.view) S.view[k] = d.view[k]; } catch (e) {} }
     readColors();
     recompute();
     wire();
     renderAll();
+    if (fromLink) save();
+    window.addEventListener("popstate", onUrlChange);
+    window.addEventListener("hashchange", onUrlChange);
   }
   boot();
 })();
