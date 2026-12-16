@@ -96,5 +96,31 @@ ok(qerr < 1e-12, "QFT of |001⟩");
 st = run(2, { kind: "zero" }, [G("H", [1]), G("H", [2]), G("Z", [2], [1]), G("H", [1]), G("H", [2]), G("X", [1]), G("X", [2]), G("Z", [2], [1]), G("X", [1]), G("X", [2]), G("H", [1]), G("H", [2])]);
 ok(Math.abs(Math.hypot(st[6], st[7]) - 1) < 1e-12, "Grover finds |11⟩");
 
+// 5. Circuits survive the trip through the share link text.
+const throws = (f) => { try { f(); return false; } catch (e) { return true; } };
+const canon = (v) => Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.keys(v).sort().reduce((o, k) => (o[k] = canon(v[k]), o), {}) : v;
+const same = (a, b) => JSON.stringify(canon(a)) === JSON.stringify(canon(b));
+const shared = [
+  { n: 2, init: { kind: "zero", bits: "00", seed: 1 }, probeStart: true, circuit: [Object.assign(G("H", [1]), { probe: true }), G("X", [2], [1])] },
+  { n: 3, init: { kind: "basis", bits: "110", seed: 1 }, probeStart: false, circuit: [G("X", [3], [1, 2]), G("SWAP", [1, 3], [2]), G("U", [2], [], [10, 20.5, -30])] },
+  { n: 1, init: { kind: "plus", bits: "0", seed: 1 }, probeStart: false, circuit: [] },
+  { n: 5, init: { kind: "random", bits: "00000", seed: 123456 }, probeStart: false, circuit: [Object.assign(G("Rz", [5], [1], [45]), { actrl: [2, 3] })] }
+];
+for (const c of shared) {
+  const text = Q.toShare(c), back = Q.fromShare(text);
+  ok(same(back, c), "share round trip: " + text);
+  ok(!/[%&#]/.test(text), "share text needs no escaping: " + text);
+  const s0 = Q.apply(Q.initState(c.init, c.n), Q.compile(c.circuit[0] || G("I", [1]), c.n));
+  const s1 = Q.apply(Q.initState(back.init, back.n), Q.compile(back.circuit[0] || G("I", [1]), back.n));
+  ok(s0.every((v, i) => v === s1[i]), "shared circuit gives the same state");
+}
+ok(Q.toShare(shared[0]) === '{"n":2,"probeStart":1,"gates":[{"gate":"H","t":[1],"probe":1},{"gate":"X","t":[2],"c":[1]}]}', "share text format");
+ok(same(Q.fromShare('{"gates":[{"gate":"H","t":3},{"gate":"Rx","t":[1]}]}').circuit[1].params, [90]), "defaults fill in missing angles");
+ok(Q.fromShare('{"gates":[{"gate":"H","t":3}]}').n === 3, "qubit count follows the gates when n is missing");
+['nope', '[]', '{"n":6}', '{"n":0}', '{"n":2,"gates":[{"gate":"Q","t":[1]}]}', '{"n":2,"gates":[{"gate":"toString","t":[1]}]}',
+ '{"n":2,"gates":[{"gate":"X","t":[3]}]}', '{"n":2,"gates":[{"gate":"X","t":[1],"c":[1]}]}', '{"n":2,"gates":[{"gate":"SWAP","t":[1]}]}',
+ '{"n":2,"gates":[{"gate":"Rx","t":[1],"p":[1,2]}]}', '{"n":2,"gates":[{"gate":"X","t":[0]}]}', '{"n":2,"init":"101"}', '{"n":2,"init":"x"}',
+ '{"n":2,"gates":{}}', '{"n":2,"gates":[null]}', '{"n":2,"gates":[{"gate":"Rx","t":[1],"p":["90"]}]}'].forEach(t => ok(throws(() => Q.fromShare(t)), "rejects " + t));
+
 console.log(fails ? `${fails} of ${checks} checks failed` : `All ${checks} checks passed`);
 process.exit(fails ? 1 : 0);
